@@ -22,6 +22,7 @@ const EXPECTED_ENV = [
   { name: 'API_NINJAS_KEY', purpose: 'daily quote' },
   { name: 'TMDB_API_KEY', purpose: 'movie night' },
   { name: 'MONTHLY_DIGEST_CHANNEL_ID', purpose: 'monthly digest', optional: true },
+  { name: 'GOOGLE_BOOKS_API_KEY', purpose: 'higher Google Books limit', optional: true },
 ];
 
 function describeEnvironment() {

@@ -46,6 +46,7 @@ function pickBookFields(book = {}) {
     description: book.description || null,
     coverUrl: book.coverUrl || null,
     openLibraryLink: book.openLibraryLink || null,
+    googleBooksLink: book.googleBooksLink || null,
     goodreadsLink: book.goodreadsLink || null,
     totalPages: Number.isFinite(book.totalPages) ? book.totalPages : null,
   };

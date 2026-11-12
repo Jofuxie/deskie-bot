@@ -1,5 +1,6 @@
 // src/functions/bookData.js
 const axios = require('axios');
+const { searchGoogleBooks } = require('./googleBooks');
 
 function truncate(text, max = 500) {
   if (!text) return 'No description available.';
@@ -80,7 +81,10 @@ function normalizeOpenLibraryDoc(doc) {
     isbn,
     totalPages,
     coverUrl,
+    // Covers looked up by ISBN alone are often blank, so Google's cover wins over those.
+    hasCoverId: Boolean(coverId),
     openLibraryLink,
+    googleBooksLink: null,
     goodreadsLink: buildGoodreadsSearchLink(title, authors),
     editionCount: doc.edition_count || 0,
     ratingsAverage: typeof doc.ratings_average === 'number' ? doc.ratings_average : null,
@@ -132,29 +136,110 @@ async function searchBooks(query, limit = 5) {
   return docs.map(normalizeOpenLibraryDoc);
 }
 
+function simplify(text = '') {
+  return String(text)
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9 ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Checks that the Google result is the same book Open Library found,
+// so we never mix one book's details into another.
+function isSameBook(openLibraryBook, googleBook) {
+  const a = simplify(openLibraryBook.title);
+  const b = simplify(googleBook.title);
+  if (!a || !b) return false;
+
+  const titlesMatch = a === b || a.startsWith(b) || b.startsWith(a);
+  if (!titlesMatch) return false;
+
+  const lastName = name => simplify(name).split(' ').pop();
+  const olAuthor = lastName(openLibraryBook.authors?.[0] || '');
+  const googleAuthors = (googleBook.authors || []).map(lastName);
+  const knownAuthors = olAuthor && olAuthor !== 'author' && googleAuthors.some(name => name && name !== 'author');
+
+  return !knownAuthors || googleAuthors.includes(olAuthor);
+}
+
+// Fills the gaps in an Open Library result with Google Books details.
+function mergeBookDetails(openLibraryBook, googleBook) {
+  if (!googleBook || !isSameBook(openLibraryBook, googleBook)) return openLibraryBook;
+
+  const merged = { ...openLibraryBook, googleBooksLink: googleBook.googleBooksLink };
+
+  // Open Library's search only gives a list of subjects, not a real summary.
+  if (googleBook.description) merged.description = googleBook.description;
+  if (!Number.isFinite(merged.totalPages) && googleBook.totalPages) merged.totalPages = googleBook.totalPages;
+  if ((!merged.coverUrl || !merged.hasCoverId) && googleBook.coverUrl) merged.coverUrl = googleBook.coverUrl;
+  if ((!merged.publisher || merged.publisher === 'Unknown') && googleBook.publisher !== 'Unknown') merged.publisher = googleBook.publisher;
+  if (!merged.isbn && googleBook.isbn) merged.isbn = googleBook.isbn;
+  if (!merged.subject?.length && googleBook.subject?.length) merged.subject = googleBook.subject;
+
+  return merged;
+}
+
+// Searches Open Library and Google Books together. Open Library leads;
+// Google Books fills in missing details, or stands in when Open Library
+// finds nothing or is down.
 async function getBestBookMatch(query) {
-  const results = await searchBooks(query, 1);
-  return results[0] || null;
+  const [openLibrary, google] = await Promise.allSettled([
+    searchBooks(query, 1),
+    searchGoogleBooks(query, 3),
+  ]);
+
+  const openLibraryBook = openLibrary.status === 'fulfilled' ? openLibrary.value[0] || null : null;
+  const googleBooks = google.status === 'fulfilled' ? google.value : [];
+
+  if (google.status === 'rejected') {
+    console.error('Google Books search failed:', google.reason?.message || google.reason);
+  }
+
+  if (openLibraryBook) {
+    const sameBook = googleBooks.find(book => isSameBook(openLibraryBook, book));
+    return mergeBookDetails(openLibraryBook, sameBook);
+  }
+
+  if (googleBooks[0]) return googleBooks[0];
+
+  // Both failed: surface the Open Library error like before.
+  if (openLibrary.status === 'rejected') throw openLibrary.reason;
+  return null;
+}
+
+function toAutocompleteChoices(results) {
+  return results.map(book => {
+    const author = book.authors?.[0] || 'Unknown Author';
+    const year =
+      book.publishedYear && book.publishedYear !== 'Unknown' ? ` (${book.publishedYear})` : '';
+
+    return {
+      name: `${book.title} — ${author}${year}`.slice(0, 100),
+      value: `${book.title} ${author}`.trim().slice(0, 100),
+    };
+  });
 }
 
 async function searchBooksForAutocomplete(query) {
   if (!query || !query.trim()) return [];
 
+  let results = [];
+
   try {
-    const results = await searchBooks(query, 6);
-
-    return results.map(book => {
-      const author = book.authors?.[0] || 'Unknown Author';
-      const year =
-        book.publishedYear && book.publishedYear !== 'Unknown' ? ` (${book.publishedYear})` : '';
-
-      return {
-        name: `${book.title} — ${author}${year}`.slice(0, 100),
-        value: `${book.title} ${author}`.trim().slice(0, 100),
-      };
-    });
+    results = await searchBooks(query, 6);
   } catch (error) {
-    console.error('Autocomplete book search failed:', error);
+    console.error('Autocomplete book search failed:', error.message || error);
+  }
+
+  if (results.length) return toAutocompleteChoices(results);
+
+  // Discord only waits 3 seconds for suggestions, so keep the backup search short.
+  try {
+    return toAutocompleteChoices(await searchGoogleBooks(query, 6, { timeout: 2000 }));
+  } catch (error) {
+    console.error('Autocomplete Google Books search failed:', error.message || error);
     return [];
   }
 }
@@ -163,4 +248,6 @@ module.exports = {
   searchBooks,
   getBestBookMatch,
   searchBooksForAutocomplete,
+  isSameBook,
+  mergeBookDetails,
 };

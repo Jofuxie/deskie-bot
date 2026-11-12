@@ -64,6 +64,15 @@ function buildBookButtons(book) {
     );
   }
 
+  if (book.googleBooksLink) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel('Google Books')
+        .setStyle(ButtonStyle.Link)
+        .setURL(book.googleBooksLink)
+    );
+  }
+
   if (book.goodreadsLink) {
     buttons.push(
       new ButtonBuilder()
