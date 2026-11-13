@@ -103,10 +103,15 @@ function normalizeOpenLibraryDoc(doc) {
   };
 }
 
-async function searchBooks(query, limit = 5) {
+// Pass a string for a general search, or { title, author } for a targeted one.
+async function searchBooks(query, limit = 5, { timeout = 15000 } = {}) {
+  const searchParams = typeof query === 'string'
+    ? { q: query }
+    : { title: query.title, ...(query.author ? { author: query.author } : {}) };
+
   const response = await axios.get('https://openlibrary.org/search.json', {
     params: {
-      q: query,
+      ...searchParams,
       limit,
       fields: [
         'key',
@@ -129,7 +134,7 @@ async function searchBooks(query, limit = 5) {
         'editions',
       ].join(','),
     },
-    timeout: 15000,
+    timeout,
   });
 
   const docs = response.data?.docs || [];
@@ -156,12 +161,14 @@ function isSameBook(openLibraryBook, googleBook) {
   const titlesMatch = a === b || a.startsWith(b) || b.startsWith(a);
   if (!titlesMatch) return false;
 
-  const lastName = name => simplify(name).split(' ').pop();
-  const olAuthor = lastName(openLibraryBook.authors?.[0] || '');
-  const googleAuthors = (googleBook.authors || []).map(lastName);
-  const knownAuthors = olAuthor && olAuthor !== 'author' && googleAuthors.some(name => name && name !== 'author');
+  // Compare by surname, checked against every part of the other names,
+  // since some records write authors as "YANG. SHUANG-ZI".
+  const olAuthor = simplify(openLibraryBook.authors?.[0] || '').split(' ').pop();
+  const googleNameParts = (googleBook.authors || []).flatMap(name => simplify(name).split(' '));
+  const knownAuthors = olAuthor && olAuthor !== 'author'
+    && googleNameParts.some(part => part && part !== 'unknown' && part !== 'author');
 
-  return !knownAuthors || googleAuthors.includes(olAuthor);
+  return !knownAuthors || googleNameParts.includes(olAuthor);
 }
 
 // Fills the gaps in an Open Library result with Google Books details.
@@ -181,13 +188,42 @@ function mergeBookDetails(openLibraryBook, googleBook) {
   return merged;
 }
 
+const hasPages = book => Number.isFinite(book?.totalPages) && book.totalPages > 0;
+const isEnglish = book => ['en', 'eng', 'Unknown'].some(code => String(book.language || 'Unknown').includes(code));
+
+// Many editions have no page count, so look across other editions of the
+// same book (Open Library first, then English Google editions, then any).
+async function findPageCount(book, { timeout = 8000 } = {}) {
+  const title = book?.title;
+  if (!title || title === 'Unknown Title') return null;
+
+  const author = book.authors?.[0] && book.authors[0] !== 'Unknown Author' ? book.authors[0] : null;
+  const lastName = author ? author.split(/\s+/).pop() : null;
+  const googleQuery = `intitle:"${title}"${lastName ? ` inauthor:"${lastName}"` : ''}`;
+
+  const [openLibrary, google] = await Promise.allSettled([
+    searchBooks({ title, author }, 5, { timeout }),
+    searchGoogleBooks(googleQuery, 15, { timeout }),
+  ]);
+
+  const sameEditions = results => (results.status === 'fulfilled' ? results.value : [])
+    .filter(candidate => hasPages(candidate) && isSameBook(book, candidate));
+
+  const googleEditions = sameEditions(google);
+  const pick = sameEditions(openLibrary)[0]
+    || googleEditions.find(isEnglish)
+    || googleEditions[0];
+
+  return pick ? pick.totalPages : null;
+}
+
 // Searches Open Library and Google Books together. Open Library leads;
 // Google Books fills in missing details, or stands in when Open Library
 // finds nothing or is down.
 async function getBestBookMatch(query) {
   const [openLibrary, google] = await Promise.allSettled([
     searchBooks(query, 1),
-    searchGoogleBooks(query, 3),
+    searchGoogleBooks(query, 5),
   ]);
 
   const openLibraryBook = openLibrary.status === 'fulfilled' ? openLibrary.value[0] || null : null;
@@ -197,16 +233,32 @@ async function getBestBookMatch(query) {
     console.error('Google Books search failed:', google.reason?.message || google.reason);
   }
 
+  let book = null;
+
   if (openLibraryBook) {
-    const sameBook = googleBooks.find(book => isSameBook(openLibraryBook, book));
-    return mergeBookDetails(openLibraryBook, sameBook);
+    const sameBook = googleBooks.find(candidate => isSameBook(openLibraryBook, candidate));
+    book = mergeBookDetails(openLibraryBook, sameBook);
+  } else if (googleBooks.length) {
+    // Prefer an English edition when Google is the only source.
+    const googleBook = googleBooks.find(isEnglish) || googleBooks[0];
+
+    // Open Library may still have it under the exact title (a general search
+    // can miss it), with a cleaner title, author and cover.
+    const retry = await searchBooks({ title: googleBook.title }, 3, { timeout: 8000 }).catch(() => []);
+    const openLibraryMatch = retry.find(candidate => isSameBook(candidate, googleBook));
+
+    book = openLibraryMatch ? mergeBookDetails(openLibraryMatch, googleBook) : googleBook;
+  } else if (openLibrary.status === 'rejected') {
+    // Both failed: surface the Open Library error like before.
+    throw openLibrary.reason;
   }
 
-  if (googleBooks[0]) return googleBooks[0];
+  if (book && !hasPages(book)) {
+    const pages = await findPageCount(book).catch(() => null);
+    if (pages) book = { ...book, totalPages: pages };
+  }
 
-  // Both failed: surface the Open Library error like before.
-  if (openLibrary.status === 'rejected') throw openLibrary.reason;
-  return null;
+  return book;
 }
 
 function toAutocompleteChoices(results) {
@@ -247,6 +299,7 @@ async function searchBooksForAutocomplete(query) {
 module.exports = {
   searchBooks,
   getBestBookMatch,
+  findPageCount,
   searchBooksForAutocomplete,
   isSameBook,
   mergeBookDetails,

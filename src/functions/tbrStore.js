@@ -379,7 +379,26 @@ async function getUserReadingEntries(guildId, userId, { includePrivate = true } 
   });
 }
 
-async function updateReadingProgress(guildId, userId, query, page) {
+// Saves a page count found after the book was added. Only fills it in when
+// it's still missing, so it never overwrites a total someone set themselves.
+async function fillMissingTotalPages(guildId, userId, entryId, totalPages) {
+  if (!Number.isFinite(totalPages) || totalPages <= 0) return null;
+
+  const collection = await getTbrCollection();
+  return collection.findOneAndUpdate(
+    {
+      guildId,
+      userId,
+      id: entryId,
+      $or: [{ totalPages: null }, { totalPages: { $exists: false } }],
+    },
+    { $set: { totalPages, 'book.totalPages': totalPages } },
+    { returnDocument: 'after' }
+  );
+}
+
+// totalPagesOverride lets the reader set or correct the book's page count.
+async function updateReadingProgress(guildId, userId, query, page, totalPagesOverride = null) {
   const matches = await findUserEntriesByTitle(guildId, userId, query, {
     state: 'reading',
     includePrivate: true,
@@ -397,7 +416,9 @@ async function updateReadingProgress(guildId, userId, query, page) {
   }
 
   const target = matches[0];
-  const totalPages = target.totalPages ?? target.book?.totalPages ?? null;
+  const totalPages = Number.isFinite(totalPagesOverride) && totalPagesOverride > 0
+    ? totalPagesOverride
+    : target.totalPages ?? target.book?.totalPages ?? null;
   const numericPage = Number(page);
 
   if (!Number.isFinite(numericPage) || numericPage < 0) {
@@ -424,6 +445,7 @@ async function updateReadingProgress(guildId, userId, query, page) {
       $set: {
         currentPage: numericPage,
         totalPages,
+        ...(totalPages ? { 'book.totalPages': totalPages } : {}),
       },
     },
     { returnDocument: 'after' }
@@ -1038,6 +1060,7 @@ module.exports = {
   startReadingEntry,
   getUserReadingEntries,
   updateReadingProgress,
+  fillMissingTotalPages,
   finishReadingEntry,
   returnReadingEntryToTbr,
   getUserFinishedEntries,

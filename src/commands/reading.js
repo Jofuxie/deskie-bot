@@ -12,8 +12,37 @@ const {
   getUserReadingEntries,
   updateReadingProgress,
   returnReadingEntryToTbr,
+  fillMissingTotalPages,
 } = require('../functions/tbrStore');
+const { findPageCount } = require('../functions/bookData');
 const { sendLog } = require('../functions/discordLogger');
+
+function formatPageLine(entry) {
+  const currentPage = entry.currentPage ?? 0;
+
+  if (!entry.totalPages) {
+    return `*Page ${currentPage} / Unknown* · set it with \`/reading progress total_pages\``;
+  }
+
+  return `*Page ${currentPage} / ${entry.totalPages}*`;
+}
+
+// When a book has no page count, look again across other editions after
+// replying (so Discord's 3-second limit isn't a problem), then update the card.
+async function fillPageCountAfterReply(interaction, entry, buildEmbed) {
+  if (entry.totalPages) return;
+
+  try {
+    const pages = await findPageCount(entry.book);
+    // A found total below the reader's current page is the wrong edition.
+    if (!pages || pages < (entry.currentPage ?? 0)) return;
+
+    const updated = await fillMissingTotalPages(interaction.guildId, entry.userId, entry.id, pages);
+    if (updated) await interaction.editReply({ embeds: [buildEmbed(updated)] });
+  } catch (error) {
+    console.error('Page count lookup failed:', error.message || error);
+  }
+}
 
 function buildProgressBar(currentPage, totalPages, size = 10) {
   if (!totalPages || totalPages <= 0) {
@@ -65,13 +94,12 @@ function buildReadingEntryText(entry, index) {
   const title = entry.book?.title || 'Unknown Title';
   const status = getProgressStatus(entry);
   const currentPage = entry.currentPage ?? 0;
-  const totalPages = entry.totalPages ?? 'Unknown';
 
   return [
     `**${index}. ${title}** — by ${authors}`,
     `${status.icon} Reading Progress ~`,
     `${buildProgressBar(currentPage, entry.totalPages)} **${status.percent}%**`,
-    `*Page ${currentPage} / ${totalPages}*`,
+    formatPageLine(entry),
   ].join('\n');
 }
 
@@ -101,7 +129,6 @@ function buildStartedEmbed(entry) {
   const authors = entry.book?.authors?.join(', ') || 'Unknown Author';
   const status = getProgressStatus(entry);
   const currentPage = entry.currentPage ?? 0;
-  const totalPages = entry.totalPages ?? 'Unknown';
 
   return new EmbedBuilder()
     .setTitle(`📖 Started Reading: ${entry.book?.title || 'Unknown Title'}`)
@@ -110,7 +137,7 @@ function buildStartedEmbed(entry) {
       `by ${authors}`,
       `${status.icon} Reading Progress ~`,
       `${buildProgressBar(currentPage, entry.totalPages)} **${status.percent}%**`,
-      `*Page ${currentPage} / ${totalPages}*`,
+      formatPageLine(entry),
     ].join('\n'))
     .setThumbnail(entry.book?.coverUrl || null)
     .setTimestamp();
@@ -120,7 +147,6 @@ function buildProgressUpdatedEmbed(entry) {
   const authors = entry.book?.authors?.join(', ') || 'Unknown Author';
   const status = getProgressStatus(entry);
   const currentPage = entry.currentPage ?? 0;
-  const totalPages = entry.totalPages ?? 'Unknown';
 
   return new EmbedBuilder()
     .setTitle(`📘 Progress Updated: ${entry.book?.title || 'Unknown Title'}`)
@@ -129,7 +155,7 @@ function buildProgressUpdatedEmbed(entry) {
       `by ${authors}`,
       `${status.icon} Reading Progress ~`,
       `${buildProgressBar(currentPage, entry.totalPages)} **${status.percent}%**`,
-      `*Page ${currentPage} / ${totalPages}*`,
+      formatPageLine(entry),
     ].join('\n'))
     .setThumbnail(entry.book?.coverUrl || null)
     .setTimestamp();
@@ -206,6 +232,13 @@ module.exports = {
             .setRequired(true)
             .setMinValue(0)
         )
+        .addIntegerOption(option =>
+          option
+            .setName('total_pages')
+            .setDescription('Total pages in your copy (set it if Deskie shows Unknown or the wrong number)')
+            .setMinValue(1)
+            .setMaxValue(10000)
+        )
     )
     .addSubcommand(subcommand =>
       subcommand
@@ -274,10 +307,12 @@ module.exports = {
           });
         }
 
-        return interaction.reply({
+        await interaction.reply({
           embeds: [buildStartedEmbed(result.entry)],
           flags: result.entry.visibility === 'private' ? MessageFlags.Ephemeral : undefined,
         });
+
+        return fillPageCountAfterReply(interaction, result.entry, buildStartedEmbed);
       } catch (error) {
         await sendLog(interaction.client, {
           title: '❌ Reading Start Error',
@@ -322,13 +357,15 @@ module.exports = {
     if (subcommand === 'progress') {
       const query = interaction.options.getString('query', true);
       const page = interaction.options.getInteger('page', true);
+      const totalPagesOverride = interaction.options.getInteger('total_pages');
 
       try {
         const result = await updateReadingProgress(
           interaction.guildId,
           interaction.user.id,
           query,
-          page
+          page,
+          totalPagesOverride
         );
 
         if (result.status === 'not_found') {
@@ -359,7 +396,7 @@ module.exports = {
 
         if (result.status === 'page_exceeds_total') {
           return interaction.reply({
-            content: `❌ That page number is higher than the known total pages (${result.totalPages}).`,
+            content: `❌ That page number is higher than the known total pages (${result.totalPages}). If your copy is longer, add \`total_pages\` with the right number.`,
             flags: MessageFlags.Ephemeral,
           });
         }
@@ -378,10 +415,12 @@ module.exports = {
           });
         }
 
-        return interaction.reply({
+        await interaction.reply({
           embeds: [buildProgressUpdatedEmbed(result.entry)],
           flags: result.entry.visibility === 'private' ? MessageFlags.Ephemeral : undefined,
         });
+
+        return fillPageCountAfterReply(interaction, result.entry, buildProgressUpdatedEmbed);
       } catch (error) {
         await sendLog(interaction.client, {
           title: '❌ Reading Progress Error',
