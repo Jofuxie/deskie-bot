@@ -11,6 +11,10 @@ const CATEGORIES = [
     commands: ['movie'],
   },
   {
+    name: '🎲 Games',
+    commands: ['roll'],
+  },
+  {
     name: '🧸 Focus & Utility',
     commands: ['pomodoro', 'remindme', 'help'],
   },
