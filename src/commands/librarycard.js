@@ -5,7 +5,18 @@ const {
 } = require('discord.js');
 
 const { getReaderStatsData } = require('../functions/tbrStore');
+const { getReadingPercent } = require('../functions/readingProgress');
+const {
+  getMonthRange,
+  getYearRange,
+  getUserFinishedInRange,
+  getCurrentManilaMonth,
+} = require('../functions/readingStats');
+const { startReactionPager, PREVIOUS, NEXT } = require('../functions/reactionPager');
+const { MONTHS, MONTH_CHOICES } = require('../data/months');
 const { sendLog } = require('../functions/discordLogger');
+
+const BOOKS_PER_PAGE = 8;
 
 const AFFIRMATION_BUCKETS = {
   active_and_finished: [
@@ -65,14 +76,7 @@ function chooseAffirmation(stats) {
 }
 
 function getProgressLabel(entry) {
-  const currentPage = Number(entry.currentPage) || 0;
-  const totalPages = Number(entry.totalPages) || 0;
-
-  if (!totalPages || currentPage <= 0) {
-    return '🔺 Just started! (0%)';
-  }
-
-  const percent = Math.round((currentPage / totalPages) * 100);
+  const percent = getReadingPercent(entry);
 
   if (percent >= 85) return `🔹 Almost done! (${percent}%)`;
   if (percent >= 35) return `🔸 Getting there! (${percent}%)`;
@@ -163,6 +167,7 @@ function buildReaderStatsEmbed(targetUser, statsData) {
   const embed = new EmbedBuilder()
     .setTitle(`📚 ${targetUser.username}'s Library Card ~`)
     .setColor(0xA78B6D)
+    .setFooter({ text: 'Add a month or year to see the books finished back then' })
     .setTimestamp();
 
   const coverEntry =
@@ -201,6 +206,108 @@ function buildReaderStatsEmbed(targetUser, statsData) {
   return embed;
 }
 
+function truncate(text, max) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function countBooks(count) {
+  return `**${count}** ${count === 1 ? 'book' : 'books'}`;
+}
+
+function summarizeFinished(entries) {
+  const ratings = entries.map(entry => entry.rating).filter(Number.isFinite);
+  const pages = entries.reduce((sum, entry) => sum + (entry.totalPages ?? entry.book?.totalPages ?? 0), 0);
+
+  return [
+    `📚 ${countBooks(entries.length)} finished`,
+    pages ? `📖 **${pages.toLocaleString('en-US')}** pages` : null,
+    ratings.length
+      ? `⭐ **${(ratings.reduce((sum, rating) => sum + rating, 0) / ratings.length).toFixed(1)}** average`
+      : null,
+  ].filter(Boolean).join(' · ');
+}
+
+function formatMonthEntry(entry, number) {
+  const title = truncate(entry.book?.title || 'Unknown Title', 100);
+  const author = truncate(entry.book?.authors?.join(', ') || 'Unknown Author', 80);
+  const totalPages = entry.totalPages ?? entry.book?.totalPages;
+  const day = new Date(entry.finishedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'Asia/Manila' });
+
+  const details = [
+    `Finished ${day}`,
+    entry.rating ? `⭐ ${entry.rating}/5` : 'No rating yet',
+    totalPages ? `${totalPages} pages` : null,
+  ].filter(Boolean).join(' · ');
+
+  return `**${number}. ${title}**, by ${author}\n╰ ${details}`;
+}
+
+// Every book finished in one month, a few per page.
+function buildMonthPages(targetUser, entries, label) {
+  const pageCount = Math.ceil(entries.length / BOOKS_PER_PAGE);
+
+  return Array.from({ length: pageCount }, (_, page) => {
+    const offset = page * BOOKS_PER_PAGE;
+    const slice = entries.slice(offset, offset + BOOKS_PER_PAGE);
+    const books = slice.map((entry, index) => formatMonthEntry(entry, offset + index + 1)).join('\n\n');
+
+    return new EmbedBuilder()
+      .setTitle(`📚 ${targetUser.username}'s Library Card — ${label}`)
+      .setColor(0xA78B6D)
+      .setDescription(`${summarizeFinished(entries)}\n\n${books}`)
+      .setThumbnail(slice.find(entry => entry.book?.coverUrl)?.book.coverUrl || null)
+      .setFooter({
+        text: pageCount > 1
+          ? `Page ${page + 1} of ${pageCount} · React ${PREVIOUS} ${NEXT} to flip pages · Private books are not shown`
+          : 'Private books are not shown',
+      });
+  });
+}
+
+// A year at a glance: how many books, and which ones, for each month.
+function buildYearEmbed(targetUser, entries, label) {
+  const byMonth = MONTHS.map(() => []);
+  for (const entry of entries) {
+    byMonth[getCurrentManilaMonth(new Date(entry.finishedAt)).monthIndex].push(entry);
+  }
+
+  const months = byMonth
+    .map((books, index) => {
+      if (!books.length) return null;
+      const titles = books.map(entry => entry.book?.title || 'Unknown Title').join(', ');
+      return `**${MONTHS[index]}** · ${countBooks(books.length)}\n╰ ${truncate(titles, 250)}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+
+  return new EmbedBuilder()
+    .setTitle(`📚 ${targetUser.username}'s Library Card — ${label}`)
+    .setColor(0xA78B6D)
+    .setDescription(`${summarizeFinished(entries)}\n\n${months}`)
+    .setFooter({ text: 'Add a month to see its full list · Private books are not shown' });
+}
+
+async function replyWithPeriod(interaction, targetUser, month, year) {
+  const targetYear = year ?? getCurrentManilaMonth().year;
+  const range = month ? getMonthRange(targetYear, month - 1) : getYearRange(targetYear);
+  const entries = await getUserFinishedInRange(interaction.guildId, targetUser.id, range);
+
+  if (!entries.length) {
+    const yearHint = month && year === null ? ' Add `year` to check a different year.' : '';
+    return interaction.reply({
+      content: `📭 No public books finished in **${range.label}** on ${targetUser.username}'s library card.${yearHint}`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  const pages = month
+    ? buildMonthPages(targetUser, entries, range.label)
+    : [buildYearEmbed(targetUser, entries, range.label)];
+
+  await interaction.reply({ embeds: [pages[0]] });
+  if (pages.length > 1) await startReactionPager(await interaction.fetchReply(), pages);
+}
+
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('librarycard')
@@ -211,12 +318,31 @@ module.exports = {
         .setDescription('Whose library card do you want to view?')
         .setRequired(false)
     )
+    .addIntegerOption(option =>
+      option
+        .setName('month')
+        .setDescription('See the books finished in this month')
+        .addChoices(...MONTH_CHOICES)
+    )
+    .addIntegerOption(option =>
+      option
+        .setName('year')
+        .setDescription('Which year (on its own, shows every month of that year)')
+        .setMinValue(2020)
+        .setMaxValue(2100)
+    )
     .setDMPermission(false),
 
   async execute(interaction) {
     const targetUser = interaction.options.getUser('user') || interaction.user;
+    const month = interaction.options.getInteger('month');
+    const year = interaction.options.getInteger('year');
 
     try {
+      if (month !== null || year !== null) {
+        return await replyWithPeriod(interaction, targetUser, month, year);
+      }
+
       const statsData = await getReaderStatsData(
         interaction.guildId,
         targetUser.id,

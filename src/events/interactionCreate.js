@@ -121,6 +121,9 @@ async function getAutocompleteChoices(interaction) {
     if (subcommand === 'progress' || subcommand === 'remove') {
       return autocompleteUserEntryTitles(guildId, userId, focused.value, { states: ['reading'] });
     }
+    if (subcommand === 'pages') {
+      return autocompleteUserEntryTitles(guildId, userId, focused.value);
+    }
   }
 
   if (interaction.commandName === 'bookreview' && focused.name === 'query') {

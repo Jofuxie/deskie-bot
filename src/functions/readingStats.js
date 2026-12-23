@@ -44,6 +44,21 @@ async function getFinishedInMonth(guildId, year, monthIndex) {
     .toArray();
 }
 
+// One reader's public finished books in a month or year, oldest first.
+async function getUserFinishedInRange(guildId, userId, { start, end }) {
+  const tbr = await getTbrCollection();
+  return tbr
+    .find({
+      guildId,
+      userId,
+      state: 'finished',
+      visibility: 'public',
+      finishedAt: { $gte: start.toISOString(), $lt: end.toISOString() },
+    })
+    .sort({ finishedAt: 1 })
+    .toArray();
+}
+
 // Start and end of a calendar year in Manila time.
 function getYearRange(year) {
   return {
@@ -252,6 +267,8 @@ module.exports = {
   getYearRange,
   resolveStatsPeriod,
   getFinishedInMonth,
+  getUserFinishedInRange,
+  getCurrentManilaMonth,
   getPeriodStats,
   getRecentReviews,
   buildStatsEmbed,

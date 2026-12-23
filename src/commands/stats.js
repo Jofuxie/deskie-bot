@@ -3,11 +3,7 @@ const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const { isAdmin } = require('../functions/adminCheck');
 const { buildStatsEmbed, resolveStatsPeriod } = require('../functions/readingStats');
 const { sendLog } = require('../functions/discordLogger');
-
-const MONTHS = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
-];
+const { MONTH_CHOICES } = require('../data/months');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -17,7 +13,7 @@ module.exports = {
       option
         .setName('month')
         .setDescription('Which month (defaults to this month)')
-        .addChoices(...MONTHS.map((name, index) => ({ name, value: index + 1 })))
+        .addChoices(...MONTH_CHOICES)
     )
     .addIntegerOption(option =>
       option

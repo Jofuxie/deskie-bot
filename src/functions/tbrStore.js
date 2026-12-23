@@ -1,4 +1,5 @@
 const { getTbrCollection, getReadingProgressLogCollection } = require('./mongo');
+const { usesPercent, estimatePage } = require('./readingProgress');
 
 // Pages-read records only need to cover the current year's stats, so each one
 // expires after ~13 months (MongoDB deletes it automatically via a TTL index).
@@ -356,6 +357,7 @@ async function startReadingEntry(guildId, userId, query) {
         state: 'reading',
         startedAt,
         currentPage: 0,
+        progressPercent: null,
         totalPages: target.totalPages ?? target.book?.totalPages ?? null,
       },
     },
@@ -379,26 +381,90 @@ async function getUserReadingEntries(guildId, userId, { includePrivate = true } 
   });
 }
 
+// Works out where the reader is once a page count is known or changes.
+// Percentage readers keep their percentage; their page estimate follows it.
+function getPageForNewTotal(entry, totalPages) {
+  if (entry.state === 'finished') return totalPages;
+  if (entry.state === 'reading' && usesPercent(entry)) return estimatePage(entry.progressPercent, totalPages);
+  return entry.currentPage ?? null;
+}
+
+async function saveTotalPages(entry, totalPages, extraFilter = {}) {
+  const collection = await getTbrCollection();
+  const currentPage = getPageForNewTotal(entry, totalPages);
+
+  const result = await collection.findOneAndUpdate(
+    { guildId: entry.guildId, userId: entry.userId, id: entry.id, state: entry.state, ...extraFilter },
+    { $set: { totalPages, currentPage, 'book.totalPages': totalPages } },
+    { returnDocument: 'after' }
+  );
+
+  // Pages read by percentage can only be counted once the page count is known.
+  // Correcting a known count isn't new reading, so it isn't logged.
+  if (result && entry.state === 'reading' && usesPercent(entry) && !entry.totalPages) {
+    await logPagesRead({
+      guildId: entry.guildId,
+      userId: entry.userId,
+      entryId: entry.id,
+      fromPage: entry.currentPage,
+      toPage: currentPage,
+    });
+  }
+
+  return result;
+}
+
 // Saves a page count found after the book was added. Only fills it in when
 // it's still missing, so it never overwrites a total someone set themselves.
 async function fillMissingTotalPages(guildId, userId, entryId, totalPages) {
   if (!Number.isFinite(totalPages) || totalPages <= 0) return null;
 
-  const collection = await getTbrCollection();
-  return collection.findOneAndUpdate(
-    {
-      guildId,
-      userId,
-      id: entryId,
-      $or: [{ totalPages: null }, { totalPages: { $exists: false } }],
-    },
-    { $set: { totalPages, 'book.totalPages': totalPages } },
-    { returnDocument: 'after' }
-  );
+  const entry = await getUserEntryById(guildId, userId, entryId);
+  if (!entry || entry.totalPages) return null;
+
+  return saveTotalPages(entry, totalPages, { totalPages: null });
 }
 
-// totalPagesOverride lets the reader set or correct the book's page count.
-async function updateReadingProgress(guildId, userId, query, page, totalPagesOverride = null) {
+// Lets a reader set the page count of their own copy, on any shelf.
+async function setEntryTotalPages(guildId, userId, query, totalPages) {
+  const matches = await findUserEntriesByTitle(guildId, userId, query, { includePrivate: true });
+
+  if (!matches.length) {
+    return { status: 'not_found' };
+  }
+
+  if (matches.length > 1) {
+    return {
+      status: 'multiple_matches',
+      matches,
+    };
+  }
+
+  const target = matches[0];
+
+  if (target.state === 'reading' && !usesPercent(target) && (target.currentPage ?? 0) > totalPages) {
+    return {
+      status: 'below_current_page',
+      entry: target,
+    };
+  }
+
+  const result = await saveTotalPages(target, totalPages);
+
+  if (!result) {
+    return { status: 'not_found' };
+  }
+
+  return {
+    status: 'updated',
+    entry: result,
+    previousTotal: target.totalPages ?? target.book?.totalPages ?? null,
+  };
+}
+
+// Progress is either a page or a percentage. totalPages (optional) lets the
+// reader set or correct the book's page count at the same time.
+async function updateReadingProgress(guildId, userId, query, { page = null, percent = null, totalPages: newTotal = null }) {
   const matches = await findUserEntriesByTitle(guildId, userId, query, {
     state: 'reading',
     includePrivate: true,
@@ -416,16 +482,14 @@ async function updateReadingProgress(guildId, userId, query, page, totalPagesOve
   }
 
   const target = matches[0];
-  const totalPages = Number.isFinite(totalPagesOverride) && totalPagesOverride > 0
-    ? totalPagesOverride
-    : target.totalPages ?? target.book?.totalPages ?? null;
-  const numericPage = Number(page);
+  const totalPages = newTotal ?? target.totalPages ?? target.book?.totalPages ?? null;
+  const byPercent = percent !== null;
+  let currentPage = page;
 
-  if (!Number.isFinite(numericPage) || numericPage < 0) {
-    return { status: 'invalid_page' };
-  }
-
-  if (totalPages && numericPage > totalPages) {
+  if (byPercent) {
+    // Without a page count, keep the last known page until one is found.
+    currentPage = totalPages ? estimatePage(percent, totalPages) : target.currentPage ?? 0;
+  } else if (totalPages && page > totalPages) {
     return {
       status: 'page_exceeds_total',
       totalPages,
@@ -443,7 +507,8 @@ async function updateReadingProgress(guildId, userId, query, page, totalPagesOve
     },
     {
       $set: {
-        currentPage: numericPage,
+        currentPage,
+        progressPercent: byPercent ? percent : null,
         totalPages,
         ...(totalPages ? { 'book.totalPages': totalPages } : {}),
       },
@@ -460,7 +525,7 @@ async function updateReadingProgress(guildId, userId, query, page, totalPagesOve
     userId,
     entryId: target.id,
     fromPage: target.currentPage,
-    toPage: numericPage,
+    toPage: currentPage,
   });
 
   return {
@@ -720,6 +785,7 @@ async function returnReadingEntryToTbr(guildId, userId, query) {
         state: 'tbr',
         startedAt: null,
         currentPage: null,
+        progressPercent: null,
         finishedAt: null,
         rating: null,
         reviewText: null,
@@ -1061,6 +1127,7 @@ module.exports = {
   getUserReadingEntries,
   updateReadingProgress,
   fillMissingTotalPages,
+  setEntryTotalPages,
   finishReadingEntry,
   returnReadingEntryToTbr,
   getUserFinishedEntries,

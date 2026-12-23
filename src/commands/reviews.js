@@ -3,14 +3,10 @@ const { SlashCommandBuilder, EmbedBuilder, MessageFlags } = require('discord.js'
 const { getMonthRange, getFinishedInMonth, getPeriodStarts } = require('../functions/readingStats');
 const { startReactionPager, PREVIOUS, NEXT } = require('../functions/reactionPager');
 const { sendLog } = require('../functions/discordLogger');
+const { MONTH_CHOICES } = require('../data/months');
 
 const BOOKS_PER_PAGE = 5;
 const REVIEW_MAX_LENGTH = 600;
-
-const MONTHS = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
-];
 
 function truncate(text, max) {
   if (!text) return '';
@@ -79,7 +75,7 @@ module.exports = {
         .setName('month')
         .setDescription('Which month')
         .setRequired(true)
-        .addChoices(...MONTHS.map((name, index) => ({ name, value: index + 1 })))
+        .addChoices(...MONTH_CHOICES)
     )
     .addIntegerOption(option =>
       option
