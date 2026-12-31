@@ -246,6 +246,16 @@ async function getSessionTotals(guildId, since, until = null) {
   };
 }
 
+// Each session that started in a period, oldest first.
+async function getSessionsInRange(guildId, since, until) {
+  const sessions = await getReadingSessionsCollection();
+  const found = await sessions
+    .find({ guildId, startedAt: { $gte: since, $lt: until } })
+    .sort({ startedAt: 1 })
+    .toArray();
+  return found.map(session => summarize(session));
+}
+
 async function getTrackingStartDate(guildId) {
   const sessions = await getReadingSessionsCollection();
   const [first] = await sessions.find({ guildId }).sort({ startedAt: 1 }).limit(1).toArray();
@@ -270,6 +280,7 @@ module.exports = {
   recoverActiveSessions,
   startReadingSessionTracker,
   getSessionTotals,
+  getSessionsInRange,
   getTrackingStartDate,
   formatDuration,
 };

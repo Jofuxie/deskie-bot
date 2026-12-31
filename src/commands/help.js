@@ -20,9 +20,31 @@ const CATEGORIES = [
   },
   {
     name: '🛠️ Admin Tools',
-    commands: ['announce', 'bookclubwelcome', 'dailyquote', 'digest', 'movienight', 'prompt', 'reactionrole', 'readingsession', 'refreshvcchat', 'say', 'saymodal', 'stats', 'wipechannel'],
+    commands: ['announce', 'bookclubwelcome', 'dailyquote', 'digest', 'export', 'movienight', 'prompt', 'reactionrole', 'readingsession', 'refreshvcchat', 'say', 'saymodal', 'stats', 'wipechannel'],
   },
 ];
+
+const FIELD_MAX_LENGTH = 1024; // Discord's limit per embed field
+
+// Splits a long section over several fields so it never passes Discord's limit.
+function buildFields(name, lines) {
+  const values = [];
+
+  for (const line of lines) {
+    const last = values.length - 1;
+    if (last >= 0 && values[last].length + line.length + 1 <= FIELD_MAX_LENGTH) {
+      values[last] += `\n${line}`;
+    } else {
+      values.push(line);
+    }
+  }
+
+  return values.map((value, index) => ({
+    name: index ? `${name} (continued)` : name,
+    value,
+    inline: false,
+  }));
+}
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -51,7 +73,7 @@ module.exports = {
         .filter(Boolean);
 
       if (lines.length) {
-        embed.addFields({ name: category.name, value: lines.join('\n'), inline: false });
+        embed.addFields(...buildFields(category.name, lines));
       }
     }
 
@@ -60,13 +82,10 @@ module.exports = {
     );
 
     if (uncategorized.length) {
-      embed.addFields({
-        name: '✨ More',
-        value: uncategorized
-          .map(command => `**/${command.data.name}** — ${command.data.description}`)
-          .join('\n'),
-        inline: false,
-      });
+      embed.addFields(...buildFields(
+        '✨ More',
+        uncategorized.map(command => `**/${command.data.name}** — ${command.data.description}`)
+      ));
     }
 
     await interaction.reply({
